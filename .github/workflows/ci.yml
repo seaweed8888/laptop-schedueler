@@ -1,4 +1,4 @@
-name: Windows package checks
+name: Package checks
 
 on:
   push:
@@ -8,12 +8,60 @@ on:
       ref:
         type: string
         default: ''
+    outputs:
+      source_sha:
+        description: Commit used to build and test the distributions
+        value: ${{ jobs.build.outputs.source_sha }}
 
 permissions:
   contents: read
 
 jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+      - id: source
+        shell: pwsh
+        run: |
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: python -m pip install build twine ruff
+      - run: python -m ruff check src tests tools
+      - run: python -m ruff format --check src tests tools
+      # The default build creates the wheel from the sdist.
+      - run: python -m build
+      - run: python -m twine check --strict dist/*
+      - name: Verify artifacts against checkout
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.ref }}
+        run: |
+          $options = @()
+          if ($env:RELEASE_TAG) { $options = @('--tag', $env:RELEASE_TAG) }
+          python tools/verify_release.py dist @options | Tee-Object -FilePath artifact-evidence.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: artifact-evidence
+          path: artifact-evidence.json
+
   test:
+    needs: build
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -24,26 +72,67 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ needs.build.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install build twine pytest ruff
-      - run: python -m build
-      - run: python -m twine check dist/*
-      - name: Install the wheel, not the source checkout
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist
+      - name: Install the verified wheel
         shell: pwsh
         run: |
           $wheel = (Get-ChildItem -LiteralPath dist -Filter '*.whl').FullName
-          python -m pip install $wheel
+          python -m pip install pytest $wheel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -c "import laptopscheduler; assert 'site-packages' in laptopscheduler.__file__; print(laptopscheduler.__file__)"
-      - run: python -m pytest -q
-      - run: python -m ruff check src tests tools
-      - run: python -m ruff format --check src tests tools
+          python -c "import importlib.metadata as m, importlib.resources as r, laptopscheduler as s; assert 'site-packages' in s.__file__; assert s.__version__ == m.version('laptopscheduler'); assert all(r.files(s).joinpath(n).is_file() for n in ('py.typed','startup.ps1'))"
+      - run: laptopscheduler --help
+      - run: python -m pytest -q --junitxml=test-results.xml
       - uses: actions/upload-artifact@v4
-        if: matrix.python == '3.14'
+        if: always()
+        with:
+          name: windows-${{ matrix.python }}-results
+          path: test-results.xml
+
+  trigger-compatibility:
+    needs: build
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        apscheduler: ['APScheduler==3.11.3', 'APScheduler>=3.11.3,<4']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.source_sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: actions/download-artifact@v4
         with:
           name: distributions
-          path: dist/*
+          path: dist
+      - shell: pwsh
+        env:
+          APSCHEDULER_REQUIREMENT: ${{ matrix.apscheduler }}
+        run: |
+          $wheel = (Get-ChildItem -LiteralPath dist -Filter '*.whl').FullName
+          python -m pip install pytest $wheel $env:APSCHEDULER_REQUIREMENT
+      - run: python -m pytest -q tests/test_scheduling.py tests/test_bug_report.py
 
+  unsupported-platform:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.source_sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist
+      - run: python -m pip install pytest dist/*.whl
+      - run: python -m pytest -q tests/test_platform.py

@@ -33,20 +33,24 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.checks.outputs.source_sha }}
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.14'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: distributions
           path: dist
-      - name: Check artifact version against requested tag
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: artifact-evidence
+      - name: Verify tag, source and digests against the tested artifacts
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          python - <<'PY'
-          import email, os, pathlib, zipfile
-          wheel, = pathlib.Path('dist').glob('*.whl')
-          with zipfile.ZipFile(wheel) as archive:
-              metadata, = [n for n in archive.namelist() if n.endswith('.dist-info/METADATA')]
-              version = email.message_from_bytes(archive.read(metadata))['Version']
-          assert os.environ['RELEASE_TAG'] == 'v' + version
-          PY
-      - uses: pypa/gh-action-pypi-publish@release/v1
+          python tools/verify_release.py dist --tag "$RELEASE_TAG" > publish-evidence.json
+          python -c 'import json; assert json.load(open("artifact-evidence.json", encoding="utf-8-sig")) == json.load(open("publish-evidence.json"))'
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

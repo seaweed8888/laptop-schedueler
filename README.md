@@ -46,7 +46,9 @@ if __name__ == "__main__":
 
 Run your application with the Python interpreter where you installed LaptopScheduler. You can execute a script by its path or use `python -m` with your application's module name. There is no required script name or directory layout. Choose your own stable `app_id` and job IDs; they identify the application's saved state and its jobs.
 
-`run()` keeps the scheduler running; Ctrl+C requests shutdown. The example runs daily at 9 a.m. in Los Angeles. With `catch_up="latest"`, it can also run the most recent missed occurrence immediately on startup, including the first launch. Use `catch_up="skip"` if you only want future scheduled times.
+`run()` keeps the scheduler running. Ctrl+C requests shutdown. This job runs daily at 9 a.m. in Los Angeles. `catch_up="latest"` can run the most recent missed occurrence on first launch. Add `first_run="future"` to start a new declaration prospectively while keeping catch-up on subsequent launches.
+
+Use [a run context](docs/operators.md#run-context) when a job processes a specific scheduled window. Declaring jobs captures their JSON arguments on queue admission. A later registration supplies the callback and prerequisite checks. A queued invocation with an incompatible signature remains pending with `invocation_incompatible` and zero new attempts until you restore the signature or repair its arguments.
 
 Schedules can also use `@scheduler.interval(id="sync", minutes=30)` for recurring intervals, or `@scheduler.date(id="one-off", run_date="2027-03-01 09:00:00")` for a specific date and time. Declare all jobs before calling `run()`.
 
@@ -79,7 +81,9 @@ This registers `LaptopScheduler-<app_id>` for your next Windows login. It uses t
 
 Startup jobs have no interactive console. Configure file logging in your application for diagnostics; console output and interactive input are unavailable. The hardware test helper writes its worker errors to `worker.log` in its evidence directory.
 
-The task runs with normal privileges, ignores duplicate instances, allows battery operation, and has no execution limit. On process failure it retries three times, one minute apart. It has no wake timer or task-wide network/idle condition. `startup_status()` reports native task state and configured paths; native `running` does not establish worker health. `uninstall_startup()` removes only the owned task and retains SQLite data.
+The task runs with normal privileges, ignores duplicate instances, allows battery operation, and has no execution limit. On process failure it retries three times, one minute apart. It has no wake timer or task-wide network/idle condition. Installation checks that the configured interpreter can resolve and load the module's code in the working directory without executing it. For packages, the entry point is `__main__`.
+
+`startup_status()` reports native task state, configured paths, and the last Task Scheduler result. For an owned task, `target_resolves` reports whether the configured target still passes the resolution check. Runtime imports and worker health require an actual launch. `uninstall_startup()` removes only the owned task and retains SQLite data.
 
 Windows must launch Python; Python cannot launch itself after reboot. This helper uses a [current-user logon trigger](https://learn.microsoft.com/en-us/windows/win32/taskschd/starting-an-executable-when-a-user-logs-on). It does not start before login or wake a powered-off laptop.
 
@@ -114,7 +118,9 @@ Use one startup registration per application. If switching from the Python helpe
 
 `LaptopScheduler(app_id, timezone=None, database=None, *, keep_awake=True, event_retention=timedelta(days=90))`
 
-`app_id` accepts 1–64 ASCII letters, digits, underscores, or hyphens and must start with a letter or digit. The default database is `%LOCALAPPDATA%\LaptopScheduler\<app_id>\ledger.sqlite3`; custom paths become absolute. Use a local disk, not a network share or a live cloud-synced database. Without an explicit timezone, the system's IANA timezone is resolved and saved on first initialization. Explicit configuration overrides that saved value.
+`app_id` accepts 1–64 ASCII letters, digits, underscores, or hyphens and must start with a letter or digit. App IDs are case-insensitive. An existing ledger retains its original spelling. Ownership spans Windows sessions on the same machine. Startup tasks run as the installing user, and task names are shared across accounts, so choose distinct app IDs for separate applications on the same machine.
+
+The default database is `%LOCALAPPDATA%\LaptopScheduler\<app_id>\ledger.sqlite3`. Reserved Windows device names such as `NUL` require an explicit database path. Custom paths become absolute. Use a local disk, away from network shares and live cloud sync. The scheduler discovers and saves the system IANA timezone only when it initializes a new ledger without an explicit timezone. A valid explicit zone can override or repair the saved value.
 
 Construction acquires application and database ownership, initializes the ledger, and recovers abandoned attempts. A second instance owning either identity is rejected. Call `shutdown()` even when using only setup or inspection methods. Each instance has one lifecycle; create a new instance after shutdown. Register the same job IDs on every launch, before `run()`.
 
@@ -129,20 +135,20 @@ Shared job options:
 | `catch_up` | `"latest"` | `latest`, `skip`, or `all` |
 | `max_lateness` | seven days | Maximum age at execution; seconds or `timedelta` |
 | `retries` | `(60, 300)` | Delays after failed attempts; seconds or timedeltas. `()` disables retries |
-| `overlap` | `"skip"` | Only supported overlap policy; skip arriving live occurrences while that job has pending/running work |
+| `overlap` | `"skip"` | Skip arriving live occurrences while that job has pending or running work. `queue_latest` and `queue` are also available. |
 | `priority` | `0` | Lower integer values run first; then oldest scheduled time |
 | `requires_network` | `False` | Require Windows to report Internet connectivity |
 | `requires_ac` | `False` | Require confirmed AC power |
 | `idle_seconds` | `0` | Minimum time since this session's last user input |
 | `args`, `kwargs` | `()`, `{}` | JSON-compatible registered arguments, copied when registered and queued |
 
-Async callables, duplicate IDs, invalid policies, non-JSON arguments, and trigger jitter are rejected. Numeric durations must be finite and nonnegative; `max_lateness` must be positive. Three default attempts means the initial attempt plus two retries. Prerequisites that fail or cannot be determined defer work without consuming an attempt. Internet connectivity does not guarantee a particular website will respond; those failures use normal retries.
+Python jobs are synchronous by default. Use `async_job=True` for a coroutine or `add_command()` for a process with a hard deadline. A synchronous job that returns an awaitable or generator fails the attempt and follows the retry policy. Duplicate IDs, invalid policies, non-JSON arguments, and trigger jitter are rejected. Durations are rounded to microseconds and must be finite and at most 3,162,240,000 seconds. Intervals and `max_lateness` must round to a positive duration. Retry delays may be zero. Three default attempts means the initial attempt plus two retries. Prerequisites that fail or cannot be determined defer work without consuming an attempt. Use an endpoint probe when a job depends on a particular service.
 
 | Method | Result / behavior |
 |---|---|
 | `run()` | Blocks; reconciles and runs work. Ordinary job exceptions remain in history; infrastructure/SQLite failures stop claims and propagate |
-| `shutdown(wait=True, timeout=30)` | Stops new claims, waits up to the timeout for active work |
-| `run_job(id)` | Durably queues a manual invocation, returns its unique run ID; execution requires `run()` |
+| `shutdown(wait=True, timeout=30)` | Requests shutdown and returns claims, callback, and ownership status |
+| `run_job(id)` | Durably queues a manual invocation and returns its unique run ID. `run()` or `run_due()` executes it. |
 | `pause_job(id)` / `resume_job(id)` | Holds scheduled work and suppresses the paused period; manual runs still work |
 | `jobs()` | Tuple of frozen `JobSnapshot` objects, including undeclared jobs marked disabled |
 | `history(job_id=None, limit=100)` | Tuple of frozen `RunSnapshot` objects, newest creation first |
@@ -158,18 +164,18 @@ Catch-up applies on first registration, within `max_lateness`, as well as after 
 | Policy | Behavior |
 |---|---|
 | `latest` | Queues the newest eligible missed occurrence. Intermediate cron scan results are never published |
-| `skip` | Discards pre-start missed occurrences. While running, dispatch can be up to 30 seconds late, bounded by `max_lateness` |
+| `skip` | Discards pre-start missed occurrences. While running, discovers an occurrence up to 30 seconds after its scheduled time, inclusive and bounded by `max_lateness` |
 | `all` | Replays oldest eligible occurrences first, at most 100 outstanding per job, replenishing as work finishes |
 
 For example, if an hourly job misses 9, 10, and 11 a.m. while the laptop is off and starts again at 11:15: `latest` queues the 11 a.m. run, `all` queues all three in order, and `skip` waits for noon. Missed runs outside `max_lateness` are not replayed.
 
 An interval without `start_date` starts at registration and has no invented historical runs. Its anchor survives restarts. A date without `run_date` also retains its original registration time. Catch-up is reconciled when `run()` starts, using the registered schedules. Manual invocations have separate identities, no lateness expiry, and never advance schedule progress. They bypass pause/overlap suppression but still use prerequisites and retries.
 
-Committed pending work and interrupted attempts survive independently of the catch-up policy. A delayed retry does not block other ready work. Queued work is checked for expiration before execution. With `all`, multiple accumulated due occurrences form a replay batch even after a short gap between scheduler checks. Replay batches may queue while that job already has pending work; a single live arrival still follows overlap suppression. Explicit manual runs are not limited to 100.
+Committed pending work and interrupted attempts survive independently of the catch-up policy. The `skip` discovery grace ends once the run is queued. Queued work can start at or before its own expiry, subject to prerequisites. A delayed retry does not block other ready work. With `all`, multiple accumulated due occurrences form a replay batch even after a short gap between scheduler checks. Replay batches may queue while that job already has pending work. A single live arrival still follows overlap suppression. Explicit manual runs are not limited to 100.
 
-Pausing holds existing queued scheduled work, without interrupting an active call. Resuming keeps that work but does not backfill the paused period. Expiration still applies. Schedule changes take effect prospectively and preserve queued occurrences/history. Queued arguments, priority, retry delays, and expiry remain those captured when queued; execution uses the current registered function and prerequisites. Removing a declaration disables that job without deleting its history or pending work.
+Pausing holds existing queued scheduled work, without interrupting an active call. Resuming keeps that work but does not backfill the paused period. Expiration still applies. Declarations are staged until `run()` activates the full set in one transaction. Equivalent trigger settings retain schedule progress. Genuine schedule changes take effect prospectively and preserve queued occurrences and history. Manual enqueue and pause/resume persist when called, including before `run()`. Queued arguments, priority, retry delays, and expiry remain those captured when queued. Execution uses the current registered function and prerequisites. Removing a declaration disables that job without deleting its history or pending work.
 
-Times use UTC identities, including distinct instances of a DST fold. Calendar behavior follows APScheduler and the selected timezone; a DST gap can shift a wall-clock trigger. Test critical local-time schedules. The dependency floor includes [APScheduler's DST fixes](https://apscheduler.readthedocs.io/en/3.x/versionhistory.html).
+Times use UTC identities, including distinct instances of a DST fold. Cron and interval bounds are inclusive by UTC instant. Naive bounds use the trigger timezone and APScheduler's normalization. An ambiguous naive time selects the first fold by default, and a nonexistent local bound moves forward by the gap. Supply an explicit UTC offset or an aware datetime with `fold=1` to select the second fold. Calendar matching follows APScheduler and the selected timezone. A DST gap can shift a wall-clock trigger. The dependency floor includes [APScheduler's DST fixes](https://apscheduler.readthedocs.io/en/3.x/versionhistory.html).
 
 ## Snapshots and persistence
 
@@ -178,15 +184,17 @@ Snapshot timestamps are timezone-aware UTC `datetime` values. Optional timestamp
 | Snapshot | Fields |
 |---|---|
 | `JobSnapshot` | `id`, `trigger` (human-readable string), `timezone`, `catch_up`, `paused`, `enabled`, `priority`, `interval_anchor`, `next_scheduled_time`, `reconciliation_target`, `outstanding` |
-| `RunSnapshot` | `run_id`, `job_id`, `scheduled_time`, `manual`, `outcome`, `attempts`, `created_at`, `started_at`, `finished_at`, `next_attempt_at`, `expires_at`, `error`, `events` |
+| `RunSnapshot` | `run_id`, `job_id`, `scheduled_time`, `manual`, `outcome`, `attempts`, `created_at`, `started_at`, `finished_at`, `next_attempt_at`, `expires_at`, `error`, `events`, `invalid_timestamps` |
 | `EventSnapshot` | `time`, `kind`, `attempt`, `error` |
-| `StartupStatus` | `registered`, `task_name`, `owned`, `python`, `arguments`, `working_directory`, `state` |
+| `StartupStatus` | `registered`, `task_name`, `owned`, `python`, `arguments`, `working_directory`, `state`, `last_task_result`, `target_resolves` |
 
-`next_scheduled_time` is the next unscanned occurrence, possibly in the past during catch-up. `reconciliation_target` is the persisted endpoint of an unfinished scan/batch. `outstanding` counts pending/running occurrences, including manual runs. Run outcomes are `pending`, `running`, `succeeded`, `failed`, `expired`, or `skipped`. Event kinds also include `queued`, `retry`, and `interrupted`. `started_at` is the latest attempt's start; `finished_at` is set only for terminal outcomes. `next_attempt_at` is meaningful only for pending work. Errors contain exception tracebacks or an interruption explanation.
+`next_scheduled_time` is the next unscanned occurrence, possibly in the past during catch-up. `reconciliation_target` is the persisted endpoint of an unfinished scan or batch. `outstanding` counts pending and running occurrences, including manual runs. Run outcomes are `pending`, `running`, `succeeded`, `failed`, `expired`, or `skipped`. Events include `queued`, `retry`, and `interrupted`. `started_at` is the latest attempt's start. `finished_at` is set only for terminal outcomes. `next_attempt_at` is meaningful for pending work. Python `history()` includes bounded error type and text. The CLI and dashboard suppress error text by default.
 
 SQLite commits an occurrence and schedule progress together, and an outcome and its event together. Claims increment attempts before invoking user code. Recovery occurs only after exclusive Windows ownership is acquired; there is no lease that could mistake a slow or sleeping live worker for a dead process. Recorded successes stay recorded. Events for terminal runs expire after 90 days by default; pending/running events and compact occurrence rows remain, preserving deduplication and history. The ledger therefore grows with occurrences. Back it up while the scheduler is shut down, or use SQLite's backup API.
 
-Schema version 1 initializes a new database transactionally. Unknown schema versions and unrelated/unversioned databases are rejected without migration. Use a dedicated database for each application.
+An invalid stored run or event timestamp appears as `None`. The run's `invalid_timestamps` lists the affected SQLite fields and their raw values as strings.
+
+Schema 3 adds indexed history, run decisions, operator requests, and worker health. The scheduler upgrades schema 1 and 2 in place and retains occurrence identities and attempt budgets. Make a verified backup before upgrading. Rollback to 1.0.0 requires that pre-upgrade snapshot. See [backup, restore, and maintenance](docs/operators.md#maintenance).
 
 ## Delivery guarantee and operational limits
 
@@ -198,13 +206,13 @@ Keep-awake runs on the worker thread and restores its previous state after outco
 
 Use Windows Credential Manager or your application's secret provider for credentials. Registered arguments and error text are stored unencrypted in the local ledger; avoid embedding credentials or tokens in either. Protect the data directory with normal per-user Windows permissions. User code chooses its own logging; the library does not configure global logging.
 
-Deferred from v1: a CLI, async jobs, concurrent workers, hard execution timeouts, dashboards, and non-Windows runtime support.
+The [operator guide](docs/operators.md) covers the CLI, dashboard, queue policies, replay, config reload, concurrent workers, async jobs, and isolated command deadlines.
 
 ## Testing status
 
 Version 1.0.0 passed 73 automated tests on each of Python 3.10–3.14 on Windows, using installed wheels. Tests include actual process-termination recovery and native Task Scheduler registration, conflict handling, and rollback.
 
-The current tree passed 82 tests on Python 3.11. The Windows/runtime tests also passed on Python 3.10 and 3.14, including launching a registered task with no console window. Saved manual reports confirm crash recovery, unchanged earlier successes, and the three catch-up policies across a short restart gap.
+Saved manual reports confirm crash recovery, unchanged earlier successes, and the three catch-up policies across a short restart gap.
 
 Manual checks involving signing out and back in, shutting down and powering on, and sleeping/resuming a physical laptop have not yet been performed. These check the full interaction with Windows and the laptop's power settings. See the [verification record](https://github.com/seaweed8888/laptop-schedueler/blob/main/docs/release.md) for procedures and results.
 

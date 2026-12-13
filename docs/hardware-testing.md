@@ -121,6 +121,8 @@ Network readiness follows Windows' Internet-connectivity report, not whether one
 
 For Task Scheduler battery behavior, also perform the sign-out/login test while unplugged. Verify the worker starts and the ordinary interval jobs run. The `ac` job must remain pending until you plug in.
 
+Run a bounded `hold` while plugged in and unplug after its first attempt starts. Confirm that the same attempt continues and the power request is released when it finishes. Repeat with a controlled job failure. Test explicit sleep and lid-close behavior separately and record the selected lid policy. For Internet tests, record VPN state and test a destination outage while Windows still reports Internet connectivity.
+
 ## Stop and remove startup
 
 ```powershell
@@ -130,5 +132,7 @@ python tools\hardware_check.py uninstall
 This requests a graceful stop, removes only the helper's owned startup task, and keeps the evidence. Let a long hold job finish before uninstalling. `stop` stops the worker without removing startup. To start a stopped worker without a new login, run `python tools\hardware_check.py` in a terminal; leave it open until you stop the worker.
 
 Every `report` saves a separate JSON report containing the environment, checkpoint, and current snapshot. Keep these files with your release notes and record hardware model, power settings, release commit, observed actions, and pass/fail for each scenario. A fresh checkpoint replaces the active comparison baseline, so save a report before moving to the next scenario.
+
+Capture `powercfg /getactivescheme`, power source, lid policy, and whether the session uses a standard or administrative Windows account. Use `laptopscheduler --database <test-ledger> doctor` after sign-in to save the native task result and worker handshake. Save `status --json` with the same database path for queue decisions. Verify that all disposable tasks are gone after uninstall.
 
 The helper intentionally does not automatically mark hardware acceptance complete. Sign-out, actual power-off, and power-state behavior need human observation. Run the automated test suite separately for DST, simulated clock jumps, contention, and injected persistence failures; do not change your Windows clock or damage the test database to reproduce them.

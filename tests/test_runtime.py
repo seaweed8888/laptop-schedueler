@@ -65,6 +65,19 @@ def test_timeout_retains_owner_until_thread_exits(make_scheduler):
     assert replacement.history()[0].outcome == "succeeded"
 
 
+def test_shutdown_from_job_persists_outcome_and_releases_owner(make_scheduler):
+    s = make_scheduler()
+    s.date(id="job", catch_up="skip")(s.shutdown)
+    run_id = s.run_job("job")
+    runner = threading.Thread(target=s.run)
+    runner.start()
+    runner.join(5)
+    assert not runner.is_alive()
+    s.shutdown()
+    (run,) = make_scheduler().history()
+    assert run.run_id == run_id and run.outcome == "succeeded"
+
+
 def test_storage_failure_propagates_through_run(make_scheduler, monkeypatch):
     s = make_scheduler()
     monkeypatch.setattr(
@@ -156,6 +169,7 @@ def test_database_contention_stops_without_claim(make_scheduler):
     s = make_scheduler()
     s.date(id="job")(lambda: pytest.fail("ran during lock failure"))
     s.run_job("job")
+    s._prepare(time.time())
     s._store.db.execute("PRAGMA busy_timeout=10")
     blocker = sqlite3.connect(s.database, isolation_level=None)
     try:
@@ -175,6 +189,7 @@ def test_priority_lower_first(make_scheduler):
     s.date(id="high", priority=-10)(lambda: calls.append("high"))
     s.run_job("low")
     s.run_job("high")
+    s._prepare(time.time())
     s._execute_one()
     s._execute_one()
     assert calls == ["high", "low"]
@@ -203,6 +218,7 @@ Path("launched.json").write_text(json.dumps({
 """,
         encoding="utf-8",
     )
+    (directory / "different.py").touch()
     s = LaptopScheduler(app, database=tmp_path / "native.sqlite3")
     try:
         assert not s.startup_status().registered
@@ -213,7 +229,7 @@ Path("launched.json").write_text(json.dumps({
         assert status.arguments == "-m check_startup"
         assert s.install_startup("check_startup", directory) == status
         with pytest.raises(RuntimeError, match="Conflicting"):
-            s.install_startup("different.module", directory)
+            s.install_startup("different", directory)
         from laptopscheduler.windows import startup
 
         with pytest.raises(RuntimeError, match="another owner"):

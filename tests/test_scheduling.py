@@ -60,6 +60,7 @@ def test_expiration_rechecked_before_execution(make_scheduler, clock):
     s.date(id="job", run_date=as_datetime(clock.now), max_lateness=60)(
         lambda: pytest.fail("expired job ran")
     )
+    s._prepare(clock.now)
     s._reconcile(clock.now)
     clock.advance(61)
     assert s._execute_one()
@@ -72,6 +73,7 @@ def test_latest_cron_scan_is_bounded_and_persisted(make_scheduler, clock, monkey
     s = make_scheduler()
     options = dict(id="job", second="*", max_lateness=35)
     s.cron(**options)(lambda: None)
+    s._prepare(clock.now)
     assert s._reconcile(clock.now)
     assert not s.history()
     scan = s.jobs()[0]
@@ -79,6 +81,7 @@ def test_latest_cron_scan_is_bounded_and_persisted(make_scheduler, clock, monkey
     s.shutdown()
     s = make_scheduler()
     s.cron(**options)(lambda: None)
+    s._prepare(clock.now)
     assert s.jobs()[0].next_scheduled_time == scan.next_scheduled_time
     while s._reconcile(clock.now):
         assert not s.history()
@@ -91,6 +94,7 @@ def test_high_frequency_latest_interval_uses_arithmetic(make_scheduler, clock):
     s.interval(id="job", seconds=0.01, start_date=as_datetime(clock.now - 86400))(
         lambda: None
     )
+    s._prepare(clock.now)
     assert not s._reconcile(clock.now)
     assert len(s.history()) == 1
     assert s.history()[0].scheduled_time.timestamp() == pytest.approx(clock.now)
@@ -99,6 +103,7 @@ def test_high_frequency_latest_interval_uses_arithmetic(make_scheduler, clock):
 def test_clock_backward_never_replays_and_forward_catches_up(make_scheduler, clock):
     s = make_scheduler()
     s.interval(id="job", seconds=60)(lambda: None)
+    s._prepare(clock.now)
     s._reconcile(clock.now)
     s._execute_one()
     clock.advance(-3600)
@@ -132,6 +137,7 @@ def test_pause_holds_pending_suppresses_period_and_allows_manual(make_scheduler,
 def test_changes_prospective_and_missing_declarations_disabled(make_scheduler, clock):
     s = make_scheduler()
     s.interval(id="job", minutes=1)(lambda: None)
+    s._prepare(clock.now)
     s._reconcile(clock.now)
     s.shutdown()
     clock.advance(600)
@@ -139,6 +145,7 @@ def test_changes_prospective_and_missing_declarations_disabled(make_scheduler, c
     assert not s.jobs()[0].enabled
     assert not s._execute_one()
     s.interval(id="job", minutes=2)(lambda: None)
+    s._prepare(clock.now)
     s._reconcile(clock.now)
     assert len(s.history()) == 1
     assert s.jobs()[0].next_scheduled_time.timestamp() == clock.now + 120
@@ -390,11 +397,13 @@ def test_pause_survives_restart_without_backfill(make_scheduler, clock):
 def test_date_without_explicit_time_keeps_original_anchor(make_scheduler, clock):
     s = make_scheduler()
     s.date(id="job")(lambda: None)
+    s._prepare(clock.now)
     scheduled = s.jobs()[0].next_scheduled_time
     s.shutdown()
     clock.advance(600)
     s = make_scheduler()
     s.date(id="job")(lambda: None)
+    s._prepare(clock.now)
     s._reconcile(clock.now)
     assert s.history()[0].scheduled_time == scheduled
     assert s._execute_one()

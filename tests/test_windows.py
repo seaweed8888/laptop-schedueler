@@ -49,6 +49,8 @@ def test_startup_input_is_json_not_shell_code(make_scheduler, tmp_path, monkeypa
 
     def run(command, **kwargs):
         captured.append((command, kwargs))
+        if command[1:3] == ["-B", "-c"]:
+            return subprocess.CompletedProcess(command, 0, b"", b"")
         payload = json.loads(kwargs["input"])
         return subprocess.CompletedProcess(
             command,
@@ -60,7 +62,9 @@ def test_startup_input_is_json_not_shell_code(make_scheduler, tmp_path, monkeypa
     monkeypatch.setattr(subprocess, "run", run)
     s = make_scheduler()
     s.install_startup("example.module", directory)
-    command, kwargs = captured[0]
+    probe, options = captured[0]
+    assert probe[-1] == "example.module" and options["cwd"] == directory
+    command, kwargs = captured[1]
     assert str(directory) not in command
     assert "example.module" not in command
     assert not kwargs.get("shell", False)
@@ -79,6 +83,7 @@ def test_startup_uses_windowless_python_in_same_environment(
     windowless = tmp_path / "pythonw.exe"
     windowless.touch()
     monkeypatch.setattr(sys, "executable", str(tmp_path / executable))
+    monkeypatch.setattr(windows, "_module_resolves", lambda *args: True)
     captured = []
     monkeypatch.setattr(
         windows,
@@ -101,6 +106,53 @@ def test_startup_missing_pythonw_does_not_register_task(tmp_path, monkeypatch):
         windows.startup("install", "test", "token", "example", tmp_path)
 
 
+def test_startup_resolves_code_without_importing_it(tmp_path, monkeypatch):
+    directory = tmp_path / "space café"
+    package = directory / "example"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("raise RuntimeError('imports must not run')")
+    (package / "worker.py").write_text(
+        "raise ImportError('runtime dependency missing')"
+    )
+    (package / "invalid.py").write_text("def invalid syntax")
+    calls = []
+
+    def bridge(payload):
+        calls.append(payload)
+        return {
+            "registered": True,
+            "task_name": payload["name"],
+            "owned": True,
+            "state": "ready",
+            "last_task_result": 267011,
+            **{
+                key: calls[0][key]
+                for key in ("python", "working_directory", "arguments")
+            },
+        }
+
+    monkeypatch.setattr(windows, "powershell", bridge)
+    for module, cwd in (
+        ("example.missing", directory),
+        ("example.invalid", directory),
+        ("example.worker", tmp_path),
+        ("example", directory),
+    ):
+        with pytest.raises(ValueError, match="Cannot resolve startup module"):
+            windows.startup("install", "test", "token", module, cwd)
+    assert not calls
+    status = windows.startup("install", "test", "token", "example.worker", directory)
+    assert status.target_resolves and status.last_task_result == 267011
+    assert not (package / "__pycache__").exists()
+    calls[0]["python"] = str(tmp_path / "moved-venv" / "pythonw.exe")
+    status = windows.startup("status", "test", "token")
+    assert (
+        status.registered
+        and status.state == "ready"
+        and status.target_resolves is False
+    )
+
+
 @pytest.mark.integration
 @pytest.mark.skipif(
     os.environ.get("LAPTOPSCHEDULER_NATIVE_TESTS") != "1",
@@ -116,10 +168,11 @@ def test_native_registration_verification_failure_rolls_back(tmp_path, monkeypat
         "function Test-Configuration($task) {\n    return $false",
     )
     (tmp_path / "startup.ps1").write_text(script, encoding="utf-8")
+    (tmp_path / "example.py").touch()
     try:
         monkeypatch.setattr(windows, "__file__", str(tmp_path / "windows.py"))
         with pytest.raises(RuntimeError, match="verification failed"):
-            s.install_startup("example.module", tmp_path)
+            s.install_startup("example", tmp_path)
         monkeypatch.setattr(windows, "__file__", original_path)
         assert not s.startup_status().registered
     finally:

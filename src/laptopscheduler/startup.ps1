@@ -37,21 +37,28 @@ function Test-Owned($task) {
     } catch { return $false }
 }
 
-function Test-Configuration($task) {
+function Test-Native($task) {
     $d = $task.Definition
     $s = $d.Settings
     return ($d.Actions.Count -eq 1 -and $d.Actions.Item(1).Type -eq 0 -and
-        $d.Actions.Item(1).Path -ceq $request.python -and
-        $d.Actions.Item(1).Arguments -ceq $request.arguments -and
-        $d.Actions.Item(1).WorkingDirectory -ceq $request.working_directory -and
         $d.Triggers.Count -eq 1 -and $d.Triggers.Item(1).Type -eq 9 -and
         (Get-Sid $d.Triggers.Item(1).UserId) -eq $sid -and $d.Triggers.Item(1).Enabled -and
+        -not $d.Triggers.Item(1).StartBoundary -and -not $d.Triggers.Item(1).EndBoundary -and
+        -not $d.Triggers.Item(1).Repetition.Interval -and
+        (-not $d.Triggers.Item(1).Delay -or $d.Triggers.Item(1).Delay -eq 'PT0S') -and
         $d.Principal.LogonType -eq 3 -and $d.Principal.RunLevel -eq 0 -and
         $s.MultipleInstances -eq 2 -and -not $s.DisallowStartIfOnBatteries -and
         -not $s.StopIfGoingOnBatteries -and $s.ExecutionTimeLimit -eq 'PT0S' -and
         $s.RestartCount -eq 3 -and $s.RestartInterval -eq 'PT1M' -and
         -not $s.WakeToRun -and -not $s.RunOnlyIfNetworkAvailable -and
         -not $s.RunOnlyIfIdle -and $s.Enabled)
+}
+
+function Test-Configuration($task) {
+    $d = $task.Definition
+    return ((Test-Native $task) -and $d.Actions.Item(1).Path -ceq $request.python -and
+        $d.Actions.Item(1).Arguments -ceq $request.arguments -and
+        $d.Actions.Item(1).WorkingDirectory -ceq $request.working_directory)
 }
 
 $task = Get-Task
@@ -112,6 +119,11 @@ if ($request.operation -eq 'install') {
         $folder.DeleteTask($taskName, 0)
         $task = $null
     }
+} elseif ($request.operation -eq 'launch') {
+    if ($null -eq $task -or -not (Test-Owned $task) -or -not (Test-Configuration $task)) {
+        throw 'Startup task changed or is no longer healthy. Run doctor again.'
+    }
+    $null = $task.Run($null)
 } elseif ($request.operation -ne 'status') {
     throw 'Unknown operation'
 }
@@ -123,9 +135,23 @@ if ($null -eq $task) {
     if ($task.Definition.Actions.Count -gt 0 -and $task.Definition.Actions.Item(1).Type -eq 0) {
         $action = $task.Definition.Actions.Item(1)
     }
-    @{ registered = $true; task_name = $taskName; owned = [bool](Test-Owned $task)
+    $owned = Test-Owned $task
+    $native = $false
+    $triggerEnabled = $false
+    if ($owned) {
+        $native = Test-Native $task
+        if ($task.Definition.Triggers.Count -eq 1 -and $task.Definition.Triggers.Item(1).Type -eq 9) {
+            $triggerEnabled = $task.Definition.Triggers.Item(1).Enabled
+        }
+    }
+    @{ registered = $true; task_name = $taskName; owned = [bool]$owned
        python = $action.Path; arguments = $action.Arguments
        working_directory = $action.WorkingDirectory
+       principal = $task.Definition.Principal.UserId
+       principal_sid = $(if ($owned) { $sid })
+       enabled = [bool]$task.Enabled; logon_trigger_enabled = [bool]$triggerEnabled
+       configuration_matches = [bool]$native
+       last_task_result = [long]$task.LastTaskResult
        state = @('unknown', 'disabled', 'queued', 'ready', 'running')[[int]$task.State]
     } | ConvertTo-Json -Compress
 }

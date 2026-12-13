@@ -46,6 +46,7 @@ def test_enqueue_progress_rolls_back_together(make_scheduler, clock, monkeypatch
         "event",
         lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("disk full")),
     )
+    s._prepare(clock.now)
     with pytest.raises(sqlite3.OperationalError):
         s._reconcile(clock.now)
     assert s._stop.is_set()
@@ -134,6 +135,7 @@ def test_manual_identity_does_not_advance_schedule_and_args_snapshot(
     args[0]["x"].append(2)
     before = s.jobs()[0].next_scheduled_time
     ids = {s.run_job("job"), s.run_job("job")}
+    s._prepare(clock.now)
     assert len(ids) == 2
     assert s.jobs()[0].next_scheduled_time == before
     assert s._execute_one() and s._execute_one()
@@ -216,6 +218,7 @@ def test_delayed_retry_does_not_block_other_work(make_scheduler, clock):
     s._execute_one()
     done = []
     s.date(id="other", run_date=as_datetime(clock.now))(lambda: done.append(1))
+    s._prepare(clock.now)
     s._reconcile(clock.now)
     assert s._execute_one()
     assert done == [1]
